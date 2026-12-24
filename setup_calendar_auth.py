@@ -1,5 +1,5 @@
-
 from pathlib import Path
+
 from google_auth_oauthlib.flow import InstalledAppFlow
 
 BASE_DIR = Path(__file__).resolve().parent

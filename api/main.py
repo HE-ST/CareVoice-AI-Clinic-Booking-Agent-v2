@@ -1,28 +1,27 @@
-
+import logging
 import os
 import uuid
-import logging
 from datetime import datetime, timedelta
 from pathlib import Path
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from livekit import api as livekit_api
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
-from livekit import api as livekit_api
 
 from api.auth import RateLimiter, require_staff
 from api.auth import router as auth_router
 from services.booking_service import (
-    get_available_doctors,
-    check_appointment_availability,
     book_appointment,
-    get_upcoming_appointments,
     cancel_appointment,
-    reschedule_appointment,
+    check_appointment_availability,
     get_all_appointments,
     get_all_patients,
+    get_available_doctors,
+    get_upcoming_appointments,
+    reschedule_appointment,
 )
 
 # Load environment variables from the project root.
@@ -63,6 +62,7 @@ app.add_middleware(
 
 
 # ---------- Request models ----------
+
 
 class AvailabilityRequest(BaseModel):
     doctor_id: int
@@ -106,6 +106,7 @@ def require_timezone(value: datetime):
 
 # ---------- Health ----------
 
+
 @app.get("/")
 async def root():
     return {
@@ -121,6 +122,7 @@ async def health():
 
 # ---------- Doctors ----------
 
+
 @app.get("/doctors")
 async def doctors(specialty: str | None = None):
     try:
@@ -134,10 +136,11 @@ async def doctors(specialty: str | None = None):
         raise HTTPException(
             status_code=500,
             detail="Could not fetch doctors.",
-        )
+        ) from None
 
 
 # ---------- Availability ----------
+
 
 @app.post("/availability")
 async def availability(data: AvailabilityRequest):
@@ -156,10 +159,11 @@ async def availability(data: AvailabilityRequest):
         raise HTTPException(
             status_code=500,
             detail="Could not check appointment availability.",
-        )
+        ) from None
 
 
 # ---------- Book appointment ----------
+
 
 @app.post("/appointments")
 async def create_appointment(data: BookingRequest):
@@ -179,10 +183,11 @@ async def create_appointment(data: BookingRequest):
         raise HTTPException(
             status_code=500,
             detail="Could not book appointment.",
-        )
+        ) from None
 
 
 # ---------- Find appointments ----------
+
 
 @app.get("/appointments")
 async def appointments(patient_phone: str):
@@ -197,7 +202,7 @@ async def appointments(patient_phone: str):
         raise HTTPException(
             status_code=500,
             detail="Could not fetch appointments.",
-        )
+        ) from None
 
 
 @app.get("/appointments/all")
@@ -212,11 +217,11 @@ async def all_appointments():
         raise HTTPException(
             status_code=500,
             detail="Could not fetch all appointments.",
-        )
-    
+        ) from None
 
 
 # ---------- Patients ----------
+
 
 @app.get("/patients")
 async def all_patients():
@@ -230,10 +235,11 @@ async def all_patients():
         raise HTTPException(
             status_code=500,
             detail="Could not fetch patients.",
-        )
+        ) from None
 
 
 # ---------- Cancel appointment ----------
+
 
 @app.post("/appointments/{appointment_id}/cancel")
 async def cancel(
@@ -252,10 +258,11 @@ async def cancel(
         raise HTTPException(
             status_code=500,
             detail="Could not cancel appointment.",
-        )
+        ) from None
 
 
 # ---------- Reschedule appointment ----------
+
 
 @app.post("/appointments/{appointment_id}/reschedule")
 async def reschedule(
@@ -277,10 +284,11 @@ async def reschedule(
         raise HTTPException(
             status_code=500,
             detail="Could not reschedule appointment.",
-        )
+        ) from None
 
 
 # ---------- LiveKit token and agent dispatch ----------
+
 
 @app.post("/token")
 async def create_token(data: TokenRequest):
@@ -354,7 +362,7 @@ async def create_token(data: TokenRequest):
         raise HTTPException(
             status_code=502,
             detail="Could not start the AI voice session.",
-        )
+        ) from None
 
     finally:
         await lkapi.aclose()
