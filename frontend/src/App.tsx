@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Room, RoomEvent, Track } from 'livekit-client'
 import {
-  LayoutGrid, Phone, Calendar, Users, BarChart3, Settings, Mic, MicOff, PhoneOff,
-  ChevronLeft, ChevronRight, Check, Sparkles, Mail, CalendarDays, User, AudioLines,
+  LayoutGrid, Phone, Users, Mic, MicOff, PhoneOff,
+  ChevronLeft, ChevronRight, Check, Sparkles, CalendarDays, User, AudioLines, LogOut,
 } from 'lucide-react'
 import './App.css'
 
@@ -22,6 +22,7 @@ interface Patient {
   phone: string
   total_appointments: number
   last_appointment: string | null
+  last_appointment_status: string | null
 }
 interface Slot { time: string; available: boolean }
 interface Appt {
@@ -57,11 +58,22 @@ const HOURS = [9, 10, 11, 13, 14, 15, 16, 17, 18]
 const label = (h: number) => `${h > 12 ? h - 12 : h}:00 ${h >= 12 ? 'PM' : 'AM'}`
 
 /* ───────────── Backend API layer ───────────── */
+const LOGIN_REQUIRED = 'staff-login-required'
+async function apiFetch(path: string, init?: RequestInit) {
+  const r = await fetch(API_BASE + path, { headers: { 'Content-Type': 'application/json' }, credentials: 'include', ...init })
+  if (r.status === 401) window.dispatchEvent(new Event(LOGIN_REQUIRED))
+  return r
+}
 async function request<T>(path: string, fallback: () => T, init?: RequestInit): Promise<{ data: T; source: Src }> {
   if (!API_BASE) return { data: fallback(), source: 'demo' }
-  const r = await fetch(API_BASE + path, { headers: { 'Content-Type': 'application/json' }, ...init })
+  const r = await apiFetch(path, init)
+  if (r.status === 401) throw new Error('Your session has ended. Please log in again.')
   if (!r.ok) throw new Error(`Backend returned ${r.status} for ${path}`)
   return { data: (await r.json()) as T, source: 'live' }
+}
+// The backend reports business failures as HTTP 200 with { success: false, message }.
+function assertSuccess(data: { success?: boolean; message?: string } | undefined, fallbackMessage: string) {
+  if (data?.success === false) throw new Error(data.message || fallbackMessage)
 }
 const api = {
   searchDoctors: (q = '') => request<Doctor[]>(`/doctors?q=${encodeURIComponent(q)}`, () => DEMO_DOCTORS),
@@ -114,11 +126,8 @@ availability: async (
     HOURS.map(async (h) => {
       const time = `${String(h).padStart(2, '0')}:00`
 
-      const response = await fetch(`${API_BASE}/availability`, {
+      const response = await apiFetch('/availability', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
         body: JSON.stringify({
           doctor_id: Number(doctorId),
           start_time: `${date}T${time}:00+05:30`,
@@ -183,6 +192,7 @@ book: async (
   )
 
   const response = result.data
+  assertSuccess(response, 'Booking failed. The appointment was not confirmed.')
 
   const start = response.start_time
     ? new Date(response.start_time)
@@ -214,15 +224,18 @@ book: async (
 },
 
 
-cancel: (id: string, phone: string) =>
-  request<any>(
+cancel: async (id: string, phone: string) => {
+  const result = await request<any>(
     `/appointments/${id}/cancel`,
     () => ({ success: true }),
     {
       method: 'POST',
       body: JSON.stringify({ patient_phone: phone }),
     }
-  ),
+  )
+  assertSuccess(result.data, 'Cancellation failed. The appointment was not cancelled.')
+  return result
+},
 reschedule: (
   id: string,
   date: string,
@@ -320,7 +333,17 @@ function useCall() {
         setMsgs((prev) => {
           const next = [...prev]
           for (const s of segs) {
-            const m: Msg = { id: s.id, who, text: s.text, at: fmt(secsRef.current) }
+            const m: Msg = {
+                    id: s.id,
+                    who,
+                    text: s.text,
+                    at: new Date().toLocaleTimeString('en-IN', {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                      hour12: true,
+                      timeZone: 'Asia/Kolkata',
+                    }),
+                  }
             const i = next.findIndex((x) => x.id === s.id)
             if (i >= 0) next[i] = { ...m, at: next[i].at }; else next.push(m)
           }
@@ -353,7 +376,7 @@ const NAV = [
 ] as const
 
 
-function Sidebar({ active, onSelect, status }: { active: string; onSelect: (n: string) => void; status: CallStatus }) {
+function Sidebar({ active, onSelect, status, onLogout }: { active: string; onSelect: (n: string) => void; status: CallStatus; onLogout?: () => void }) {
   return (
     <aside className="sidebar">
       <div className="brand"><span className="logo"><AudioLines size={22} /></span><b>CareVoice</b></div>
@@ -363,6 +386,11 @@ function Sidebar({ active, onSelect, status }: { active: string; onSelect: (n: s
             <Icon size={18} /><span>{name}</span>
           </button>
         ))}
+        {onLogout && (
+          <button className="nav" aria-label="Log out" onClick={onLogout}>
+            <LogOut size={18} /><span>Log out</span>
+          </button>
+        )}
       </nav>
       <div className="agent-state">
         <i className="dot on" />
@@ -434,6 +462,22 @@ function CallPanel({ call }: { call: ReturnType<typeof useCall> }) {
     </section>
   )
 }
+function formatTime(time: string) {
+  const match = time.match(/^(\d{1,2}):(\d{2})(?::\d{2})?$/)
+
+  if (!match) return time
+
+  const date = new Date()
+  date.setHours(Number(match[1]), Number(match[2]), 0, 0)
+
+  return date.toLocaleTimeString('en-IN', {
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+  })
+}
+
+
 
 function Booking(p: {
   doctors: Doctor[]
@@ -451,6 +495,9 @@ function Booking(p: {
   patientPhone: string
   setPatientPhone: (s: string) => void
   rescheduleAppointment: Appt | undefined
+  setIsRescheduling: (value: boolean) => void
+  setRescheduleAppointment: (value: Appt | undefined) => void
+  setNotice: (message: string) => void
 })  {
   const todayDate = useMemo(() => { const d = new Date(); return new Date(d.getFullYear(), d.getMonth(), d.getDate()) }, [])
   const [start, setStart] = useState(todayDate)
@@ -473,7 +520,7 @@ function Booking(p: {
           <button aria-label="Next six days" onClick={() => shift(6)}><ChevronRight size={16} /></button>
         </div>
       </header>
-      {p.rescheduleAppointment && (
+      {p.rescheduleAppointment && !p.slot && (
   <div className="existing-appointment">
     <div className="existing-appointment-header">
       <b>Existing appointment</b>
@@ -489,7 +536,7 @@ function Booking(p: {
     </p>
 
     <p>Date: {p.rescheduleAppointment.date}</p>
-    <p>Time: {p.rescheduleAppointment.time}</p>
+    <p>Time: {formatTime(p.rescheduleAppointment.time)}</p>
   </div>
 )}
       <div className="doctors">
@@ -529,7 +576,7 @@ function Booking(p: {
         {p.date && !p.loading && p.slots.length === 0 && <p className="empty">No times returned for this date.</p>}
         {p.slots.map((s) => (
           <button key={s.time} disabled={!s.available} className={s.time === p.slot ? 'slot on' : 'slot'} onClick={() => p.setSlot(s.time)}>
-            {s.time}{s.time === p.slot && <><Check size={14} className="tick" /><small>Selected</small></>}{!s.available && <small>Unavailable</small>}
+            {formatTime(s.time)}{s.time === p.slot && <><Check size={14} className="tick" /><small>Selected</small></>}{!s.available && <small>Unavailable</small>}
           </button>
         ))}
       </div>
@@ -538,11 +585,25 @@ function Booking(p: {
       
       <footer className="bk-foot">
         <span className="muted">
-          {p.slot ? `${p.date} · ${p.slot}` : 'No time selected'}
+          {p.slot ? `${p.date} · ${formatTime(p.slot)}` : 'No time selected'}
           {doc?.duration ? ` · ${doc.duration} min` : ''}
         </span>
 
         <div className="booking-actions">
+        {p.rescheduleAppointment && (
+            <button
+              type="button"
+              className="ghost danger"
+              onClick={() => {
+                p.setRescheduleAppointment(undefined)
+                p.setIsRescheduling(false)
+                p.setSlot('')
+                p.setNotice('Rescheduling cancelled.')
+              }}
+            >
+              Cancel Reschedule
+            </button>
+          )}
         <button
             className="ghost"
             disabled={p.loading}
@@ -588,28 +649,6 @@ function Stats({ appts, doctors, source }: { appts: Appt[]; doctors: Doctor[]; s
   )
 }
 
-function Contact({ appt, doctor, live, sync, onCancel }: { appt?: Appt; doctor?: Doctor; live: boolean; sync: string; onCancel: () => void }) {
-  return (
-    <section className="card contact">
-      <h2>Contact <small className="muted">(Auto-populated)</small></h2>
-      <div className="c-body">
-        <div className="initials">JK</div>
-        <div className="c-info">
-          <b>{PATIENT.name}</b>
-          <p><Phone size={14} /> {PATIENT.phone}</p>
-          <p><Mail size={14} /> {PATIENT.email}</p>
-          <span className="tag">{PATIENT.isNew ? 'New Patient' : 'Existing Patient'}</span>
-        </div>
-        <dl>
-          <dt>Status</dt><dd><span className={`status ${appt?.status ?? (live ? 'live' : '')}`}>{appt ? appt.status : live ? 'Live Call' : 'No call'}</span></dd>
-          <dt>Appointment</dt><dd>{appt && appt.status === 'confirmed' ? `${doctor?.name ?? 'Doctor'} · ${appt.date} ${appt.time}` : 'None booked'}</dd>
-          <dt>Calendar sync</dt><dd>{sync}</dd>
-        </dl>
-      </div>
-      {appt?.status === 'confirmed' && <button className="ghost danger" onClick={onCancel}>Cancel appointment</button>}
-    </section>
-  )
-}
 
 
 
@@ -703,6 +742,61 @@ function Confirm({
   );
 }
 
+/* ───────────── Staff login ───────────── */
+async function checkSession(): Promise<boolean> {
+  const r = await fetch(`${API_BASE}/auth/me`, { credentials: 'include' })
+  if (!r.ok) throw new Error(`Backend returned ${r.status}`)
+  return (await r.json()).authenticated === true
+}
+
+function StaffLogin({ onLogin }: { onLogin: () => void }) {
+  const [password, setPassword] = useState('')
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  const submit = async (e: { preventDefault: () => void }) => {
+    e.preventDefault()
+    setBusy(true)
+    setError('')
+    try {
+      const r = await fetch(`${API_BASE}/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ password }),
+      })
+      if (r.ok) { onLogin(); return }
+      const detail = (await r.json().catch(() => null))?.detail
+      setError(typeof detail === 'string' ? detail : 'Could not log in. Please try again.')
+    } catch {
+      setError('Could not reach the clinic server. Please try again.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <section className="card staff-login">
+      <h1>Staff login</h1>
+      <p className="muted">Patient details are only available to clinic staff.</p>
+      <form className="patient-form" onSubmit={submit}>
+        <label htmlFor="staff-password">Password</label>
+        <input
+          id="staff-password"
+          type="password"
+          autoComplete="current-password"
+          autoFocus
+          maxLength={200}
+          value={password}
+          onChange={(e) => setPassword(e.target.value)}
+        />
+        {error && <div className="error" role="alert">{error}</div>}
+        <button className="primary" disabled={busy || !password}>{busy ? 'Logging in…' : 'Log in'}</button>
+      </form>
+    </section>
+  )
+}
+
 /* ───────────── App ───────────── */
 export default function App() {
   const call = useCall()
@@ -719,6 +813,15 @@ export default function App() {
   const [loading, setLoading] = useState(false)
   const [pending, setPending] = useState<Action | null>(null)
   const [notice, setNotice] = useState('')
+  useEffect(() => {
+      if (!notice) return
+
+      const timer = setTimeout(() => {
+        setNotice('')
+      }, 5000)
+
+      return () => clearTimeout(timer)
+    }, [notice])
   const [patientName, setPatientName ] = useState('')
   const [patientPhone, setPatientPhone ] = useState('')
   const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false)
@@ -728,16 +831,46 @@ export default function App() {
   const [rescheduleAppointment, setRescheduleAppointment] = useState<Appt | undefined>()
   const [patients, setPatients] = useState<Patient[]>([])
   const [patientSearch, setPatientSearch] = useState('')
+  // Demo mode has no backend and no real data, so it needs no login.
+  const [isStaff, setIsStaff] = useState(!API_BASE)
   
   
 
   const fail = (e: unknown) => setNotice(e instanceof Error ? e.message : 'Something went wrong')
 
+  // Forget everything about patients as soon as the staff session ends.
+  const endStaffSession = useCallback(() => {
+    setIsStaff(false)
+    setAppts([]); setPatients([]); setPatientSearch('')
+    setActive(undefined); setRescheduleAppointment(undefined); setIsRescheduling(false)
+    setPatientName(''); setPatientPhone(''); setReschedulePatientPhone('')
+    setPending(null); setCancelConfirmOpen(false); setRescheduleConfirmOpen(false); setRescheduleReviewOpen(false)
+    setDate(''); setSlot(''); setSlots([]); setNotice('')
+  }, [])
+
+  const logout = async () => {
+    try {
+      const r = await fetch(`${API_BASE}/auth/logout`, { method: 'POST', credentials: 'include' })
+      if (!r.ok) throw new Error()
+      endStaffSession()
+    } catch {
+      setNotice('Could not log out. Please try again.')
+    }
+  }
+
   useEffect(() => {
+    if (!API_BASE) return
+    checkSession().then(setIsStaff).catch(() => setIsStaff(false))
+    window.addEventListener(LOGIN_REQUIRED, endStaffSession)
+    return () => window.removeEventListener(LOGIN_REQUIRED, endStaffSession)
+  }, [endStaffSession])
+
+  useEffect(() => {
+    if (!isStaff) return
     api.searchDoctors().then((r) => { setDoctors(r.data); setSource(r.source); if (r.data[0]) setDoctorId(r.data[0].id) }).catch(fail)
     api.getAllAppointments().then((r) => setAppts(r.data)).catch(fail)
     api.getAllPatients().then((r) => setPatients(r.data)).catch(fail)
-  }, [])
+  }, [isStaff])
     
   useEffect(() => {
   if (!date) return
@@ -914,19 +1047,22 @@ const confirmCancellation = async () => {
     setCancelConfirmOpen(false)
     setNotice('Appointment cancelled successfully.')
   } catch (e) {
+    // Close the dialog so the error behind it is visible.
+    setCancelConfirmOpen(false)
     fail(e)
   }
 }
-  const sync = source === 'demo' ? 'Demo — not synced' : 'Synced by backend'
   const doc = doctors.find((d) => d.id === (active?.doctorId || doctorId))
   const detail = pending === 'cancel' && active ? `${active.date} at ${active.time}` : `${doc?.name ?? ''} · ${date} at ${slot}`
   return (
     <div className="app">
-      <Sidebar active={nav} onSelect={setNav} status={call.status} />
+      <Sidebar active={nav} onSelect={setNav} status={call.status} onLogout={API_BASE && isStaff ? logout : undefined} />
       <main>
            {nav === 'Calls' && <CallPanel call={call} />}
 
-          {nav === 'Dashboard' && (
+          {nav !== 'Calls' && !isStaff && <StaffLogin onLogin={() => setIsStaff(true)} />}
+
+          {nav === 'Dashboard' && isStaff && (
               <div className="dashboard-layout">
 
                 <div className="dashboard-stats">
@@ -979,13 +1115,16 @@ const confirmCancellation = async () => {
                     patientPhone={patientPhone}
                     setPatientPhone={setPatientPhone}
                     rescheduleAppointment={rescheduleAppointment}
+                    setIsRescheduling={setIsRescheduling}
+                    setRescheduleAppointment={setRescheduleAppointment}
+                    setNotice={setNotice}
                   />
                 </div>
 
               </div>
             )}
 
-            {nav === 'Patients' && (
+            {nav === 'Patients' && isStaff && (
                 <section className="card patients-card">
                   <h1>Patients</h1>
                   <p className="muted">
@@ -1021,6 +1160,7 @@ const confirmCancellation = async () => {
                                 <th>Patient Name</th>
                                 <th>Phone</th>
                                 <th>Appointments</th>
+                                <th>Appointment Status</th>
                                 <th>Last Appointment</th>
                               </tr>
                             </thead>
@@ -1032,6 +1172,18 @@ const confirmCancellation = async () => {
                                   <td>{p.full_name}</td>
                                   <td>{p.phone}</td>
                                   <td>{p.total_appointments}</td>
+
+                                  <td>
+                                    {p.last_appointment_status ? (
+                                      <span className={`status ${p.last_appointment_status}`}>
+                                        {p.last_appointment_status.charAt(0).toUpperCase() +
+                                          p.last_appointment_status.slice(1)}
+                                      </span>
+                                    ) : (
+                                      'No appointments'
+                                    )}
+                                  </td>
+
                                   <td>
                                     {p.last_appointment
                                       ? new Date(p.last_appointment)
@@ -1045,7 +1197,7 @@ const confirmCancellation = async () => {
 
                               {filteredPatients.length === 0 && (
                                 <tr>
-                                  <td colSpan={5}>
+                                  <td colSpan={6}>
                                     No patients found.
                                   </td>
                                 </tr>
@@ -1186,14 +1338,14 @@ const confirmCancellation = async () => {
         </p>
 
         <p>Date: {rescheduleAppointment.date}</p>
-        <p>Time: {rescheduleAppointment.time}</p>
+        <p>Time: {formatTime(rescheduleAppointment.time)}</p>
 
         <hr />
 
         <h4>New appointment</h4>
 
         <p>Date: {date}</p>
-        <p>Time: {slot}</p>
+        <p>Time: {formatTime(slot)}</p>
       </div>
 
       <div>

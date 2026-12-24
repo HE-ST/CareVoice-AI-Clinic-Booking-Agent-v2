@@ -6,12 +6,14 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
-from livekit import api
+from livekit import api as livekit_api
 
+from api.auth import RateLimiter, require_staff
+from api.auth import router as auth_router
 from services.booking_service import (
     get_available_doctors,
     check_appointment_availability,
@@ -33,7 +35,18 @@ logger = logging.getLogger("clinic-api")
 app = FastAPI(
     title="Clinic AI Booking API",
     version="1.0.0",
+    # Locks every route except those in api.auth.PUBLIC_ROUTES.
+    dependencies=[Depends(require_staff)],
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
 )
+app.include_router(auth_router)
+
+# Each voice call can use paid AI services, so limit how many can be started.
+AGENT_NAME = "my-agent"
+call_burst_limiter = RateLimiter(limit=10, window_seconds=60)
+call_hourly_limiter = RateLimiter(limit=60, window_seconds=60 * 60)
 
 app.add_middleware(
     CORSMiddleware,
@@ -80,7 +93,6 @@ class RescheduleRequest(BaseModel):
 class TokenRequest(BaseModel):
     identity: str | None = None
     name: str | None = None
-    agent_name: str = "my-agent"
 
 
 def require_timezone(value: datetime):
@@ -282,11 +294,14 @@ async def create_token(data: TokenRequest):
             detail="LiveKit environment configuration is incomplete.",
         )
 
+    call_burst_limiter.hit()
+    call_hourly_limiter.hit()
+
     room_name = f"clinic-call-{uuid.uuid4().hex[:12]}"
     identity = data.identity or f"patient-{uuid.uuid4().hex[:8]}"
     participant_name = data.name or "Clinic Patient"
 
-    lkapi = api.LiveKitAPI(
+    lkapi = livekit_api.LiveKitAPI(
         url=livekit_url,
         api_key=api_key,
         api_secret=api_secret,
@@ -295,7 +310,7 @@ async def create_token(data: TokenRequest):
     try:
         # Create a room for this browser call.
         await lkapi.room.create_room(
-            api.CreateRoomRequest(
+            livekit_api.CreateRoomRequest(
                 name=room_name,
                 empty_timeout=300,
                 max_participants=5,
@@ -304,19 +319,19 @@ async def create_token(data: TokenRequest):
 
         # Dispatch the registered AI receptionist.
         await lkapi.agent_dispatch.create_dispatch(
-            api.CreateAgentDispatchRequest(
-                agent_name=data.agent_name,
+            livekit_api.CreateAgentDispatchRequest(
+                agent_name=AGENT_NAME,
                 room=room_name,
             )
         )
 
         # Generate a token for the browser participant.
         token = (
-            api.AccessToken(api_key, api_secret)
+            livekit_api.AccessToken(api_key, api_secret)
             .with_identity(identity)
             .with_name(participant_name)
             .with_grants(
-                api.VideoGrants(
+                livekit_api.VideoGrants(
                     room_join=True,
                     room=room_name,
                     can_publish=True,

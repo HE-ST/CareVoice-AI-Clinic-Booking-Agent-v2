@@ -68,6 +68,12 @@ def check_appointment_availability(
             "message": "Appointment time must include a timezone.",
         }
 
+    if start_time <= datetime.now(INDIA_TZ):
+        return {
+            "available": False,
+            "message": "The appointment time must be in the future.",
+        }
+
     with psycopg.connect(get_database_url()) as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -141,6 +147,12 @@ def book_appointment(
         return {
             "success": False,
             "message": "Appointment time must include a timezone.",
+        }
+
+    if start_time <= datetime.now(INDIA_TZ):
+        return {
+            "success": False,
+            "message": "The appointment time must be in the future.",
         }
 
     database_url = get_database_url()
@@ -685,7 +697,14 @@ def get_all_patients() -> list[dict]:
             p.full_name,
             p.phone,
             COUNT(a.id) AS total_appointments,
-            MAX(a.start_time) AS last_appointment
+            MAX(a.start_time) AS last_appointment,
+            (
+                SELECT a2.status
+                FROM appointments a2
+                WHERE a2.patient_id = p.id
+                ORDER BY a2.start_time DESC, a2.id DESC
+                LIMIT 1
+            ) AS last_appointment_status
         FROM patients p
         LEFT JOIN appointments a ON a.patient_id = p.id
         GROUP BY p.id, p.full_name, p.phone
@@ -706,6 +725,7 @@ def get_all_patients() -> list[dict]:
             "last_appointment": (
                 row[4].isoformat() if row[4] else None
             ),
+            "last_appointment_status": row[5],
         }
         for row in rows
     ]

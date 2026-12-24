@@ -101,17 +101,31 @@ Create the PostgreSQL database and execute the database schema scripts provided 
 
 Configure the database connection using the environment variables required by the backend.
 
-### 5. Start the backend API
+### 5. Set the staff password and start the backend API
+
+The Dashboard and Patients pages need a shared staff password (at least 12 characters):
+
+```bash
+uv run python set_staff_password.py
+```
+
+Run it again to change the password, which also logs everyone out. Restart the API afterwards.
 
 ```bash
 uv run uvicorn api.main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
-API documentation:
-
-`http://127.0.0.1:8000/docs`
 
 ### 6. Start the frontend
+
+Create `frontend/.env`:
+
+```text
+VITE_API_BASE=/api
+VITE_TOKEN_URL=/api/token
+```
+
+The Vite dev server forwards `/api` to `http://127.0.0.1:8000`. If you host the built site elsewhere, set up the same forwarding there.
 
 Open another terminal:
 
@@ -135,25 +149,37 @@ Configure the required LiveKit, AI model and speech service credentials before s
 
 ## API Endpoints
 
-| Endpoint | Purpose |
-|---|---|
-| `GET /health` | Check API health |
-| `GET /doctors` | Retrieve doctors |
-| `GET /availability` | Check appointment availability |
-| `POST /appointments` | Book an appointment |
-| `POST /appointments/{id}/cancel` | Cancel an appointment |
-| `POST /appointments/{id}/reschedule` | Reschedule an appointment |
-| `GET /appointments/all` | Retrieve appointments |
-| `GET /patients` | Retrieve patients |
-| `POST /token` | Generate LiveKit access token |
+| Endpoint | Purpose | Access |
+|---|---|---|
+| `GET /health` | Check API health | Public |
+| `POST /token` | Start a voice call (limited to 10 a minute, 60 an hour) | Public |
+| `POST /auth/login`, `POST /auth/logout`, `GET /auth/me` | Staff session | Public |
+| `GET /doctors` | Retrieve doctors | Staff |
+| `POST /availability` | Check appointment availability | Staff |
+| `GET /appointments` | Find appointments by phone number | Staff |
+| `POST /appointments` | Book an appointment | Staff |
+| `POST /appointments/{id}/cancel` | Cancel an appointment | Staff |
+| `POST /appointments/{id}/reschedule` | Reschedule an appointment | Staff |
+| `GET /appointments/all` | Retrieve appointments | Staff |
+| `GET /patients` | Retrieve patients | Staff |
+
+New endpoints need a staff login unless they are added to `PUBLIC_ROUTES` in `api/auth.py`.
+
+## Tests
+
+```bash
+uv run pytest
+```
+
+Only `tests/` is collected. The `test_*.py` scripts in the project root write to the real database and Google Calendar.
 
 ## Security Notes
 
 - Never upload `.env` or `.env.local`.
 - Never commit Google OAuth credentials or token files.
 - Keep LiveKit API secrets private.
-- Protect administrative API endpoints before public deployment.
-- Use appropriate authentication and authorization for production.
+- Use HTTPS for any public deployment so the staff password and session cookie are encrypted.
+- Voice callers are identified only by phone number. Add stronger verification before using real patient data.
 
 ## Project Purpose
 
