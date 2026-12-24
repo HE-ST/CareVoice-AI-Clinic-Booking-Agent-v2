@@ -1,26 +1,27 @@
-
+import logging
 import os
 import uuid
-import logging
 from datetime import datetime, timedelta
 from pathlib import Path
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from livekit import api as livekit_api
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
-from livekit import api
 
+from api.auth import RateLimiter, require_staff
+from api.auth import router as auth_router
 from services.booking_service import (
-    get_available_doctors,
-    check_appointment_availability,
     book_appointment,
-    get_upcoming_appointments,
     cancel_appointment,
-    reschedule_appointment,
+    check_appointment_availability,
     get_all_appointments,
     get_all_patients,
+    get_available_doctors,
+    get_upcoming_appointments,
+    reschedule_appointment,
 )
 
 # Load environment variables from the project root.
@@ -33,7 +34,18 @@ logger = logging.getLogger("clinic-api")
 app = FastAPI(
     title="Clinic AI Booking API",
     version="1.0.0",
+    # Locks every route except those in api.auth.PUBLIC_ROUTES.
+    dependencies=[Depends(require_staff)],
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
 )
+app.include_router(auth_router)
+
+# Each voice call can use paid AI services, so limit how many can be started.
+AGENT_NAME = "my-agent"
+call_burst_limiter = RateLimiter(limit=10, window_seconds=60)
+call_hourly_limiter = RateLimiter(limit=60, window_seconds=60 * 60)
 
 app.add_middleware(
     CORSMiddleware,
@@ -50,6 +62,7 @@ app.add_middleware(
 
 
 # ---------- Request models ----------
+
 
 class AvailabilityRequest(BaseModel):
     doctor_id: int
@@ -80,7 +93,6 @@ class RescheduleRequest(BaseModel):
 class TokenRequest(BaseModel):
     identity: str | None = None
     name: str | None = None
-    agent_name: str = "my-agent"
 
 
 def require_timezone(value: datetime):
@@ -93,6 +105,7 @@ def require_timezone(value: datetime):
 
 
 # ---------- Health ----------
+
 
 @app.get("/")
 async def root():
@@ -109,6 +122,7 @@ async def health():
 
 # ---------- Doctors ----------
 
+
 @app.get("/doctors")
 async def doctors(specialty: str | None = None):
     try:
@@ -122,10 +136,11 @@ async def doctors(specialty: str | None = None):
         raise HTTPException(
             status_code=500,
             detail="Could not fetch doctors.",
-        )
+        ) from None
 
 
 # ---------- Availability ----------
+
 
 @app.post("/availability")
 async def availability(data: AvailabilityRequest):
@@ -144,10 +159,11 @@ async def availability(data: AvailabilityRequest):
         raise HTTPException(
             status_code=500,
             detail="Could not check appointment availability.",
-        )
+        ) from None
 
 
 # ---------- Book appointment ----------
+
 
 @app.post("/appointments")
 async def create_appointment(data: BookingRequest):
@@ -167,10 +183,11 @@ async def create_appointment(data: BookingRequest):
         raise HTTPException(
             status_code=500,
             detail="Could not book appointment.",
-        )
+        ) from None
 
 
 # ---------- Find appointments ----------
+
 
 @app.get("/appointments")
 async def appointments(patient_phone: str):
@@ -185,7 +202,7 @@ async def appointments(patient_phone: str):
         raise HTTPException(
             status_code=500,
             detail="Could not fetch appointments.",
-        )
+        ) from None
 
 
 @app.get("/appointments/all")
@@ -200,11 +217,11 @@ async def all_appointments():
         raise HTTPException(
             status_code=500,
             detail="Could not fetch all appointments.",
-        )
-    
+        ) from None
 
 
 # ---------- Patients ----------
+
 
 @app.get("/patients")
 async def all_patients():
@@ -218,10 +235,11 @@ async def all_patients():
         raise HTTPException(
             status_code=500,
             detail="Could not fetch patients.",
-        )
+        ) from None
 
 
 # ---------- Cancel appointment ----------
+
 
 @app.post("/appointments/{appointment_id}/cancel")
 async def cancel(
@@ -240,10 +258,11 @@ async def cancel(
         raise HTTPException(
             status_code=500,
             detail="Could not cancel appointment.",
-        )
+        ) from None
 
 
 # ---------- Reschedule appointment ----------
+
 
 @app.post("/appointments/{appointment_id}/reschedule")
 async def reschedule(
@@ -265,10 +284,11 @@ async def reschedule(
         raise HTTPException(
             status_code=500,
             detail="Could not reschedule appointment.",
-        )
+        ) from None
 
 
 # ---------- LiveKit token and agent dispatch ----------
+
 
 @app.post("/token")
 async def create_token(data: TokenRequest):
@@ -282,11 +302,14 @@ async def create_token(data: TokenRequest):
             detail="LiveKit environment configuration is incomplete.",
         )
 
+    call_burst_limiter.hit()
+    call_hourly_limiter.hit()
+
     room_name = f"clinic-call-{uuid.uuid4().hex[:12]}"
     identity = data.identity or f"patient-{uuid.uuid4().hex[:8]}"
     participant_name = data.name or "Clinic Patient"
 
-    lkapi = api.LiveKitAPI(
+    lkapi = livekit_api.LiveKitAPI(
         url=livekit_url,
         api_key=api_key,
         api_secret=api_secret,
@@ -295,7 +318,7 @@ async def create_token(data: TokenRequest):
     try:
         # Create a room for this browser call.
         await lkapi.room.create_room(
-            api.CreateRoomRequest(
+            livekit_api.CreateRoomRequest(
                 name=room_name,
                 empty_timeout=300,
                 max_participants=5,
@@ -304,19 +327,19 @@ async def create_token(data: TokenRequest):
 
         # Dispatch the registered AI receptionist.
         await lkapi.agent_dispatch.create_dispatch(
-            api.CreateAgentDispatchRequest(
-                agent_name=data.agent_name,
+            livekit_api.CreateAgentDispatchRequest(
+                agent_name=AGENT_NAME,
                 room=room_name,
             )
         )
 
         # Generate a token for the browser participant.
         token = (
-            api.AccessToken(api_key, api_secret)
+            livekit_api.AccessToken(api_key, api_secret)
             .with_identity(identity)
             .with_name(participant_name)
             .with_grants(
-                api.VideoGrants(
+                livekit_api.VideoGrants(
                     room_join=True,
                     room=room_name,
                     can_publish=True,
@@ -339,7 +362,7 @@ async def create_token(data: TokenRequest):
         raise HTTPException(
             status_code=502,
             detail="Could not start the AI voice session.",
-        )
+        ) from None
 
     finally:
         await lkapi.aclose()

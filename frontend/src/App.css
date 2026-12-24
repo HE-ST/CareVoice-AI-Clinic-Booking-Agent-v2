@@ -944,3 +944,6 @@ main {
    color: #647D79;
   opacity: 1;
 }
+.staff-login{align-self:start;justify-self:center;width:100%;max-width:420px;margin:40px auto;padding:28px}
+.staff-login .primary{margin-top:14px}
+.staff-login h1{margin:0 0 8px;font-size:26px;color:var(--t)}
