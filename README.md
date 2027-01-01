@@ -14,7 +14,12 @@ The project combines LiveKit Agents, Python, PostgreSQL, Google Calendar and a R
 - **Appointment Rescheduling:** Change an existing appointment.
 - **Google Calendar Integration:** Synchronize appointments with Google Calendar.
 - **Patient Management:** View and manage patient information.
-- **Admin Dashboard:** Monitor calls, appointments and patients.
+- **One Login Page:** Patients sign up and log in with their phone number; staff use the shared clinic password.
+- **Staff Dashboard:** Manage all appointments and patients.
+- **Patient Dashboard:** Patients see, book, move and cancel only their own appointments.
+- **Doctor Timing:** Staff set each doctor's weekly hours and days off. Voice and website bookings both follow them. A new doctor cannot be booked until their hours are set.
+- **Call Popup:** Start a voice call from either dashboard. The receptionist knows which patient is logged in.
+- **Hindi and English Calls:** The receptionist speaks Hinglish by default and switches to English when the caller does.
 - **REST API:** Backend endpoints for appointment and clinic operations.
 
 ## Technology Stack
@@ -27,7 +32,7 @@ The project combines LiveKit Agents, Python, PostgreSQL, Google Calendar and a R
 | Database | PostgreSQL |
 | Voice Communication | LiveKit |
 | Speech-to-Text | AssemblyAI |
-| Text-to-Speech | Fish Audio |
+| Text-to-Speech | Cartesia (Hindi and English) |
 | Language Model | Google Gemma |
 | Calendar Integration | Google Calendar API |
 | Icons | Lucide React |
@@ -101,9 +106,15 @@ Create the PostgreSQL database and execute the database schema scripts provided 
 
 Configure the database connection using the environment variables required by the backend.
 
+If your database is older than the patient login or doctor timing features, add their tables. Existing doctors start with Monday to Saturday, 9 to 12 and 1 to 7. This is safe to run more than once:
+
+```bash
+uv run python database/migrate.py
+```
+
 ### 5. Set the staff password and start the backend API
 
-The Dashboard and Patients pages need a shared staff password (at least 12 characters):
+Set a shared staff password (at least 12 characters). Patient logins need this step too:
 
 ```bash
 uv run python set_staff_password.py
@@ -152,24 +163,31 @@ Configure the required LiveKit, AI model and speech service credentials before s
 | Endpoint | Purpose | Access |
 |---|---|---|
 | `GET /health` | Check API health | Public |
-| `POST /token` | Start a voice call (limited to 10 a minute, 60 an hour) | Public |
-| `POST /auth/login`, `POST /auth/logout`, `GET /auth/me` | Staff session | Public |
-| `GET /doctors` | Retrieve doctors | Staff |
-| `POST /availability` | Check appointment availability | Staff |
-| `GET /appointments` | Find appointments by phone number | Staff |
-| `POST /appointments` | Book an appointment | Staff |
-| `POST /appointments/{id}/cancel` | Cancel an appointment | Staff |
-| `POST /appointments/{id}/reschedule` | Reschedule an appointment | Staff |
-| `GET /appointments/all` | Retrieve appointments | Staff |
-| `GET /patients` | Retrieve patients | Staff |
+| `POST /auth/login` | Staff login | Public |
+| `POST /auth/patient/login`, `/signup`, `/redeem` | Patient login, new account, clinic code | Public |
+| `POST /auth/logout`, `GET /auth/me` | Session | Public |
+| `GET /doctors`, `GET /slots`, `POST /availability` | Doctors, their hours and free times | Any login |
+| `GET /schedule`, `POST /doctors/{id}/hours` | See and change doctors' hours | Staff |
+| `POST /leave`, `POST /leave/{id}/remove` | Add and remove days off | Staff |
+| `POST /token` | Start a voice call (10 a minute, 60 an hour) | Any login |
+| `GET /me/appointments`, `POST /me/appointments` | See and book own appointments | Patient |
+| `POST /me/appointments/{id}/cancel`, `/reschedule` | Change own appointments | Patient |
+| `GET /appointments/all`, `GET /patients` | All appointments and patients | Staff |
+| `GET /appointments`, `POST /appointments` | Find or book for a patient | Staff |
+| `POST /appointments/{id}/cancel`, `/reschedule` | Change any appointment | Staff |
+| `POST /patients/{id}/login-code` | One-time login code for a patient | Staff |
 
-New endpoints need a staff login unless they are added to `PUBLIC_ROUTES` in `api/auth.py`.
+New endpoints need a staff login unless they are listed in `PUBLIC_ROUTES` or `SHARED_ROUTES` in `api/auth.py`, or start with `/me/`.
+
+A patient the clinic already knows cannot sign up with their phone number alone. Staff create a login code for them on the Patients page, after checking who they are. The same code resets a forgotten password.
 
 ## Tests
 
 ```bash
 uv run pytest
 ```
+
+Set `TEST_DATABASE_URL` to an empty, throwaway PostgreSQL database to also run the database tests. They erase it first.
 
 Only `tests/` is collected. The `test_*.py` scripts in the project root write to the real database and Google Calendar.
 
@@ -179,7 +197,7 @@ Only `tests/` is collected. The `test_*.py` scripts in the project root write to
 - Never commit Google OAuth credentials or token files.
 - Keep LiveKit API secrets private.
 - Use HTTPS for any public deployment so the staff password and session cookie are encrypted.
-- Voice callers are identified only by phone number. Add stronger verification before using real patient data.
+- New phone numbers are not verified by SMS. Add that before using real patient data, so nobody can register a number that is not theirs.
 
 ## Project Purpose
 

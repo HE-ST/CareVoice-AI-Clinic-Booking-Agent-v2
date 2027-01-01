@@ -1,9 +1,6 @@
-import os
 from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
 
 import psycopg
-from dotenv import load_dotenv
 from psycopg import errors
 
 from services.calendar_service import (
@@ -11,17 +8,8 @@ from services.calendar_service import (
     get_calendar_service,
     update_calendar_event,
 )
-
-load_dotenv(".env.local")
-
-INDIA_TZ = ZoneInfo("Asia/Kolkata")
-
-
-def get_database_url():
-    database_url = os.getenv("DATABASE_URL")
-    if not database_url:
-        raise RuntimeError("DATABASE_URL is missing from .env.local")
-    return database_url
+from services.db import INDIA_TZ, get_database_url
+from services.schedule_service import describe_hours, why_closed
 
 
 def get_available_doctors(specialty: str | None = None) -> list[dict]:
@@ -42,6 +30,7 @@ def get_available_doctors(specialty: str | None = None) -> list[dict]:
     with psycopg.connect(get_database_url()) as conn, conn.cursor() as cur:
         cur.execute(query, params)
         rows = cur.fetchall()
+        hours = describe_hours(cur)
 
     return [
         {
@@ -49,6 +38,7 @@ def get_available_doctors(specialty: str | None = None) -> list[dict]:
             "name": row[1],
             "specialty": row[2],
             "appointment_duration_minutes": row[3],
+            "hours": hours.get(row[0], "No working hours set"),
         }
         for row in rows
     ]
@@ -88,6 +78,10 @@ def check_appointment_availability(
                 "available": False,
                 "message": "Doctor not found or inactive.",
             }
+
+        closed = why_closed(cur, doctor_id, start_time, doctor[0])
+        if closed:
+            return {"available": False, "message": closed}
 
         duration = timedelta(minutes=doctor[0])
         end_time = start_time + duration
@@ -176,6 +170,10 @@ def book_appointment(
                 }
 
             doctor_name, duration_minutes = doctor
+            closed = why_closed(cur, doctor_id, start_time, duration_minutes)
+            if closed:
+                return {"success": False, "message": closed}
+
             end_time = start_time + timedelta(minutes=duration_minutes)
 
             cur.execute(
@@ -367,14 +365,13 @@ def get_upcoming_appointments(patient_phone: str) -> list[dict]:
     ]
 
 
-def get_all_appointments() -> list[dict]:
-    """Fetch all appointments for the dashboard."""
-
-    query = """
+def _list_appointments(where: str = "", params: tuple = ()) -> list[dict]:
+    query = f"""
         SELECT
             a.id,
             a.doctor_id,
             p.full_name,
+            p.phone,
             d.full_name,
             d.specialty,
             a.start_time,
@@ -383,11 +380,12 @@ def get_all_appointments() -> list[dict]:
         FROM appointments a
         JOIN patients p ON a.patient_id = p.id
         JOIN doctors d ON a.doctor_id = d.id
+        {where}
         ORDER BY a.start_time DESC
     """
 
     with psycopg.connect(get_database_url()) as conn, conn.cursor() as cur:
-        cur.execute(query)
+        cur.execute(query, params)
         rows = cur.fetchall()
 
     return [
@@ -395,14 +393,25 @@ def get_all_appointments() -> list[dict]:
             "appointment_id": row[0],
             "doctor_id": row[1],
             "patient_name": row[2],
-            "doctor": row[3],
-            "specialty": row[4],
-            "start_time": row[5].isoformat(),
-            "end_time": row[6].isoformat(),
-            "status": row[7],
+            "patient_phone": row[3],
+            "doctor": row[4],
+            "specialty": row[5],
+            "start_time": row[6].isoformat(),
+            "end_time": row[7].isoformat(),
+            "status": row[8],
         }
         for row in rows
     ]
+
+
+def get_all_appointments() -> list[dict]:
+    """Fetch all appointments for the staff dashboard."""
+    return _list_appointments()
+
+
+def get_patient_appointments(patient_id: int) -> list[dict]:
+    """Fetch one patient's appointments, past and cancelled ones included."""
+    return _list_appointments("WHERE a.patient_id = %s", (patient_id,))
 
 
 def cancel_appointment(
@@ -573,7 +582,7 @@ def reschedule_appointment(
             (
                 old_start_time,
                 old_end_time,
-                _doctor_id,
+                doctor_id,
                 event_id,
                 _patient_name,
                 doctor_name,
@@ -588,6 +597,10 @@ def reschedule_appointment(
                         "Please contact the clinic."
                     ),
                 }
+
+            closed = why_closed(cur, doctor_id, new_start_time, duration_minutes)
+            if closed:
+                return {"success": False, "message": closed}
 
             # Step 2: Calculate the new appointment end time.
             new_end_time = new_start_time + timedelta(minutes=duration_minutes)
@@ -686,7 +699,12 @@ def get_all_patients() -> list[dict]:
                 WHERE a2.patient_id = p.id
                 ORDER BY a2.start_time DESC, a2.id DESC
                 LIMIT 1
-            ) AS last_appointment_status
+            ) AS last_appointment_status,
+            EXISTS (
+                SELECT 1
+                FROM patient_accounts pa
+                WHERE pa.patient_id = p.id AND pa.password_hash IS NOT NULL
+            ) AS has_login
         FROM patients p
         LEFT JOIN appointments a ON a.patient_id = p.id
         GROUP BY p.id, p.full_name, p.phone
@@ -705,6 +723,7 @@ def get_all_patients() -> list[dict]:
             "total_appointments": row[3],
             "last_appointment": (row[4].isoformat() if row[4] else None),
             "last_appointment_status": row[5],
+            "has_login": row[6],
         }
         for row in rows
     ]
