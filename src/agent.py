@@ -86,9 +86,14 @@ def caller_lines(chat_ctx: llm.ChatContext) -> list[str]:
 
 VOICE_LANGUAGES = {"English": "en", "Hinglish": "hi"}
 LANGUAGE_NOTES = {
-    "English": "Reply in English only. Do not use any Hindi in this reply.",
+    "English": (
+        "Say your next reply in English only, without any Hindi. "
+        "Output only the words to speak, with no label or note."
+    ),
     "Hinglish": (
-        "Reply in Hinglish: Hindi words in Devanagari, English words in English letters."
+        "Say your next reply in everyday Hindi, written in Devanagari, with common "
+        "English words in English letters. "
+        "Output only the words to speak, with no label or note."
     ),
 }
 
