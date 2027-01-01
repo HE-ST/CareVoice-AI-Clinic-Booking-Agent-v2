@@ -1,4 +1,3 @@
-
 import os
 
 import psycopg
@@ -12,18 +11,17 @@ if not database_url:
     raise RuntimeError("DATABASE_URL is missing from .env.local")
 
 try:
-    with psycopg.connect(database_url) as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT current_database(), version();")
-            database_name, version = cur.fetchone()
+    with psycopg.connect(database_url) as conn, conn.cursor() as cur:
+        cur.execute("SELECT current_database(), version();")
+        database_name, version = cur.fetchone()
 
-            cur.execute("""
+        cur.execute("""
                 SELECT table_name
                 FROM information_schema.tables
                 WHERE table_schema = 'public'
                 ORDER BY table_name;
             """)
-            tables = [row[0] for row in cur.fetchall()]
+        tables = [row[0] for row in cur.fetchall()]
 
     print("Database connection successful!")
     print(f"Database: {database_name}")

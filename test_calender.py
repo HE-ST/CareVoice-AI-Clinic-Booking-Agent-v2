@@ -1,6 +1,5 @@
-
-from pathlib import Path
 from datetime import datetime, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from google.oauth2.credentials import Credentials
@@ -17,15 +16,11 @@ def main():
     if not TOKEN_FILE.exists():
         raise FileNotFoundError("token.json not found. Run OAuth setup first.")
 
-    credentials = Credentials.from_authorized_user_file(
-        str(TOKEN_FILE), SCOPES
-    )
+    credentials = Credentials.from_authorized_user_file(str(TOKEN_FILE), SCOPES)
     service = build("calendar", "v3", credentials=credentials)
 
     start_time = datetime.now(TIMEZONE) + timedelta(days=1)
-    start_time = start_time.replace(
-        hour=11, minute=0, second=0, microsecond=0
-    )
+    start_time = start_time.replace(hour=11, minute=0, second=0, microsecond=0)
 
     # If 11 AM has already passed today, the date is still tomorrow.
     end_time = start_time + timedelta(minutes=15)
@@ -43,10 +38,14 @@ def main():
         },
     }
 
-    created_event = service.events().insert(
-        calendarId="primary",
-        body=event,
-    ).execute()
+    created_event = (
+        service.events()
+        .insert(
+            calendarId="primary",
+            body=event,
+        )
+        .execute()
+    )
 
     print("Test event created successfully!")
     print("Event ID:", created_event["id"])

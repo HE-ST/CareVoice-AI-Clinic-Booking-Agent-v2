@@ -1,28 +1,15 @@
-
-import os
 from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
 
 import psycopg
 from psycopg import errors
-from dotenv import load_dotenv
 
 from services.calendar_service import (
     create_calendar_event,
     get_calendar_service,
     update_calendar_event,
 )
-
-load_dotenv(".env.local")
-
-INDIA_TZ = ZoneInfo("Asia/Kolkata")
-
-
-def get_database_url():
-    database_url = os.getenv("DATABASE_URL")
-    if not database_url:
-        raise RuntimeError("DATABASE_URL is missing from .env.local")
-    return database_url
+from services.db import INDIA_TZ, get_database_url
+from services.schedule_service import describe_hours, why_closed
 
 
 def get_available_doctors(specialty: str | None = None) -> list[dict]:
@@ -40,10 +27,10 @@ def get_available_doctors(specialty: str | None = None) -> list[dict]:
 
     query += " ORDER BY full_name"
 
-    with psycopg.connect(get_database_url()) as conn:
-        with conn.cursor() as cur:
-            cur.execute(query, params)
-            rows = cur.fetchall()
+    with psycopg.connect(get_database_url()) as conn, conn.cursor() as cur:
+        cur.execute(query, params)
+        rows = cur.fetchall()
+        hours = describe_hours(cur)
 
     return [
         {
@@ -51,6 +38,7 @@ def get_available_doctors(specialty: str | None = None) -> list[dict]:
             "name": row[1],
             "specialty": row[2],
             "appointment_duration_minutes": row[3],
+            "hours": hours.get(row[0], "No working hours set"),
         }
         for row in rows
     ]
@@ -68,28 +56,37 @@ def check_appointment_availability(
             "message": "Appointment time must include a timezone.",
         }
 
-    with psycopg.connect(get_database_url()) as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
+    if start_time <= datetime.now(INDIA_TZ):
+        return {
+            "available": False,
+            "message": "The appointment time must be in the future.",
+        }
+
+    with psycopg.connect(get_database_url()) as conn, conn.cursor() as cur:
+        cur.execute(
+            """
                 SELECT appointment_duration_minutes
                 FROM doctors
                 WHERE id = %s AND is_active = TRUE
                 """,
-                (doctor_id,),
-            )
-            doctor = cur.fetchone()
+            (doctor_id,),
+        )
+        doctor = cur.fetchone()
 
-            if doctor is None:
-                return {
-                    "available": False,
-                    "message": "Doctor not found or inactive.",
-                }
+        if doctor is None:
+            return {
+                "available": False,
+                "message": "Doctor not found or inactive.",
+            }
 
-            duration = timedelta(minutes=doctor[0])
-            end_time = start_time + duration
+        closed = why_closed(cur, doctor_id, start_time, doctor[0])
+        if closed:
+            return {"available": False, "message": closed}
 
-            query = """
+        duration = timedelta(minutes=doctor[0])
+        end_time = start_time + duration
+
+        query = """
                 SELECT EXISTS (
                     SELECT 1
                     FROM appointments
@@ -99,16 +96,16 @@ def check_appointment_availability(
                       AND end_time > %s
             """
 
-            params = [doctor_id, end_time, start_time]
+        params = [doctor_id, end_time, start_time]
 
-            if exclude_appointment_id is not None:
-                query += " AND id <> %s"
-                params.append(exclude_appointment_id)
+        if exclude_appointment_id is not None:
+            query += " AND id <> %s"
+            params.append(exclude_appointment_id)
 
-            query += ")"
+        query += ")"
 
-            cur.execute(query, params)
-            has_conflict = cur.fetchone()[0]
+        cur.execute(query, params)
+        has_conflict = cur.fetchone()[0]
 
     return {
         "available": not has_conflict,
@@ -143,62 +140,70 @@ def book_appointment(
             "message": "Appointment time must include a timezone.",
         }
 
+    if start_time <= datetime.now(INDIA_TZ):
+        return {
+            "success": False,
+            "message": "The appointment time must be in the future.",
+        }
+
     database_url = get_database_url()
     event_id = None
     appointment_id = None
 
     # Step 1: Reserve the slot in PostgreSQL.
     try:
-        with psycopg.connect(database_url) as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
+        with psycopg.connect(database_url) as conn, conn.cursor() as cur:
+            cur.execute(
+                """
                     SELECT full_name, appointment_duration_minutes
                     FROM doctors
                     WHERE id = %s AND is_active = TRUE
                     """,
-                    (doctor_id,),
-                )
-                doctor = cur.fetchone()
+                (doctor_id,),
+            )
+            doctor = cur.fetchone()
 
-                if doctor is None:
-                    return {
-                        "success": False,
-                        "message": "Doctor not found or inactive.",
-                    }
+            if doctor is None:
+                return {
+                    "success": False,
+                    "message": "Doctor not found or inactive.",
+                }
 
-                doctor_name, duration_minutes = doctor
-                end_time = start_time + timedelta(minutes=duration_minutes)
+            doctor_name, duration_minutes = doctor
+            closed = why_closed(cur, doctor_id, start_time, duration_minutes)
+            if closed:
+                return {"success": False, "message": closed}
 
-                cur.execute(
-                    """
+            end_time = start_time + timedelta(minutes=duration_minutes)
+
+            cur.execute(
+                """
                     INSERT INTO patients (full_name, phone)
                     VALUES (%s, %s)
                     ON CONFLICT (phone)
                     DO UPDATE SET full_name = EXCLUDED.full_name
                     RETURNING id
                     """,
-                    (patient_name.strip(), patient_phone.strip()),
-                )
-                patient_id = cur.fetchone()[0]
+                (patient_name.strip(), patient_phone.strip()),
+            )
+            patient_id = cur.fetchone()[0]
 
-                cur.execute(
-                    """
+            cur.execute(
+                """
                     INSERT INTO appointments
                         (patient_id, doctor_id, start_time, end_time, status)
                     VALUES (%s, %s, %s, %s, 'pending')
                     RETURNING id
                     """,
-                    (patient_id, doctor_id, start_time, end_time),
-                )
-                appointment_id = cur.fetchone()[0]
+                (patient_id, doctor_id, start_time, end_time),
+            )
+            appointment_id = cur.fetchone()[0]
 
     except errors.ExclusionViolation:
         return {
             "success": False,
             "message": (
-                "That appointment slot was just booked. "
-                "Please choose another time."
+                "That appointment slot was just booked. Please choose another time."
             ),
         }
     except Exception:
@@ -214,7 +219,6 @@ def book_appointment(
         print("DEBUG original start:", repr(start_time))
         print("DEBUG calendar start:", repr(calendar_start))
         print("DEBUG calendar end:", repr(calendar_end))
-        
 
         event = create_calendar_event(
             patient_name=patient_name.strip(),
@@ -223,25 +227,24 @@ def book_appointment(
             end_time=calendar_end,
         )
         event_id = event["event_id"]
-        
 
     except Exception:
         import logging
+
         logging.getLogger("booking_service").exception(
             "Google Calendar event creation failed"
         )
         # Calendar failed, so release the reserved database slot.
         try:
-            with psycopg.connect(database_url) as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        """
-                        UPDATE appointments
-                        SET status = 'cancelled'
-                        WHERE id = %s AND status = 'pending'
-                        """,
-                        (appointment_id,),
-                    )
+            with psycopg.connect(database_url) as conn, conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE appointments
+                    SET status = 'cancelled'
+                    WHERE id = %s AND status = 'pending'
+                    """,
+                    (appointment_id,),
+                )
         except Exception:
             pass
 
@@ -256,21 +259,20 @@ def book_appointment(
 
     # Step 3: Save the event ID and confirm the appointment.
     try:
-        with psycopg.connect(database_url) as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
+        with psycopg.connect(database_url) as conn, conn.cursor() as cur:
+            cur.execute(
+                """
                     UPDATE appointments
                     SET google_calendar_event_id = %s,
                         status = 'confirmed'
                     WHERE id = %s AND status = 'pending'
                     RETURNING id
                     """,
-                    (event_id, appointment_id),
-                )
+                (event_id, appointment_id),
+            )
 
-                if cur.fetchone() is None:
-                    raise RuntimeError("Could not confirm the appointment.")
+            if cur.fetchone() is None:
+                raise RuntimeError("Could not confirm the appointment.")
 
     except Exception:
         # Best-effort cleanup if PostgreSQL confirmation fails.
@@ -286,16 +288,15 @@ def book_appointment(
             pass
 
         try:
-            with psycopg.connect(database_url) as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        """
-                        UPDATE appointments
-                        SET status = 'cancelled'
-                        WHERE id = %s AND status = 'pending'
-                        """,
-                        (appointment_id,),
-                    )
+            with psycopg.connect(database_url) as conn, conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE appointments
+                    SET status = 'cancelled'
+                    WHERE id = %s AND status = 'pending'
+                    """,
+                    (appointment_id,),
+                )
         except Exception:
             pass
 
@@ -318,6 +319,7 @@ def book_appointment(
         "google_calendar_event_id": event_id,
         "message": "Appointment booked and confirmed successfully.",
     }
+
 
 def get_upcoming_appointments(patient_phone: str) -> list[dict]:
     """Find upcoming confirmed appointments for a registered phone number."""
@@ -344,10 +346,9 @@ def get_upcoming_appointments(patient_phone: str) -> list[dict]:
         ORDER BY a.start_time
     """
 
-    with psycopg.connect(get_database_url()) as conn:
-        with conn.cursor() as cur:
-            cur.execute(query, (patient_phone.strip(),))
-            rows = cur.fetchall()
+    with psycopg.connect(get_database_url()) as conn, conn.cursor() as cur:
+        cur.execute(query, (patient_phone.strip(),))
+        rows = cur.fetchall()
 
     return [
         {
@@ -364,14 +365,13 @@ def get_upcoming_appointments(patient_phone: str) -> list[dict]:
     ]
 
 
-def get_all_appointments() -> list[dict]:
-    """Fetch all appointments for the dashboard."""
-
-    query = """
+def _list_appointments(where: str = "", params: tuple = ()) -> list[dict]:
+    query = f"""
         SELECT
             a.id,
             a.doctor_id,
             p.full_name,
+            p.phone,
             d.full_name,
             d.specialty,
             a.start_time,
@@ -380,27 +380,38 @@ def get_all_appointments() -> list[dict]:
         FROM appointments a
         JOIN patients p ON a.patient_id = p.id
         JOIN doctors d ON a.doctor_id = d.id
+        {where}
         ORDER BY a.start_time DESC
     """
 
-    with psycopg.connect(get_database_url()) as conn:
-        with conn.cursor() as cur:
-            cur.execute(query)
-            rows = cur.fetchall()
+    with psycopg.connect(get_database_url()) as conn, conn.cursor() as cur:
+        cur.execute(query, params)
+        rows = cur.fetchall()
 
     return [
         {
             "appointment_id": row[0],
             "doctor_id": row[1],
             "patient_name": row[2],
-            "doctor": row[3],
-            "specialty": row[4],
-            "start_time": row[5].isoformat(),
-            "end_time": row[6].isoformat(),
-            "status": row[7],
+            "patient_phone": row[3],
+            "doctor": row[4],
+            "specialty": row[5],
+            "start_time": row[6].isoformat(),
+            "end_time": row[7].isoformat(),
+            "status": row[8],
         }
         for row in rows
     ]
+
+
+def get_all_appointments() -> list[dict]:
+    """Fetch all appointments for the staff dashboard."""
+    return _list_appointments()
+
+
+def get_patient_appointments(patient_id: int) -> list[dict]:
+    """Fetch one patient's appointments, past and cancelled ones included."""
+    return _list_appointments("WHERE a.patient_id = %s", (patient_id,))
 
 
 def cancel_appointment(
@@ -419,10 +430,9 @@ def cancel_appointment(
 
     # Step 1: Cancel the appointment in PostgreSQL.
     try:
-        with psycopg.connect(database_url) as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
+        with psycopg.connect(database_url) as conn, conn.cursor() as cur:
+            cur.execute(
+                """
                     UPDATE appointments a
                     SET status = 'cancelled'
                     FROM patients p
@@ -435,21 +445,21 @@ def cancel_appointment(
                         a.id,
                         a.google_calendar_event_id
                     """,
-                    (appointment_id, patient_phone.strip()),
-                )
+                (appointment_id, patient_phone.strip()),
+            )
 
-                appointment = cur.fetchone()
+            appointment = cur.fetchone()
 
-                if appointment is None:
-                    return {
-                        "success": False,
-                        "message": (
-                            "No matching upcoming confirmed appointment "
-                            "was found. Please check the appointment details."
-                        ),
-                    }
+            if appointment is None:
+                return {
+                    "success": False,
+                    "message": (
+                        "No matching upcoming confirmed appointment "
+                        "was found. Please check the appointment details."
+                    ),
+                }
 
-                cancelled_id, event_id = appointment
+            cancelled_id, event_id = appointment
 
     except Exception:
         return {
@@ -482,8 +492,7 @@ def cancel_appointment(
             "appointment_id": cancelled_id,
             "calendar_deleted": True,
             "message": (
-                "Appointment cancelled successfully, "
-                "and Google Calendar event deleted."
+                "Appointment cancelled successfully, and Google Calendar event deleted."
             ),
         }
 
@@ -498,6 +507,7 @@ def cancel_appointment(
                 "Manual calendar cleanup is required."
             ),
         }
+
 
 def reschedule_appointment(
     appointment_id: int,
@@ -535,12 +545,10 @@ def reschedule_appointment(
 
     try:
         # Keep the database transaction open while updating Google Calendar.
-        with psycopg.connect(database_url) as conn:
-            with conn.cursor() as cur:
-
-                # Step 1: Find and lock the patient's appointment.
-                cur.execute(
-                    """
+        with psycopg.connect(database_url) as conn, conn.cursor() as cur:
+            # Step 1: Find and lock the patient's appointment.
+            cur.execute(
+                """
                     SELECT
                         a.start_time,
                         a.end_time,
@@ -558,71 +566,72 @@ def reschedule_appointment(
                       AND a.start_time > NOW()
                     FOR UPDATE OF a
                     """,
-                    (appointment_id, patient_phone.strip()),
-                )
+                (appointment_id, patient_phone.strip()),
+            )
 
-                appointment = cur.fetchone()
+            appointment = cur.fetchone()
 
-                if appointment is None:
-                    return {
-                        "success": False,
-                        "message": (
-                            "No matching upcoming confirmed appointment "
-                            "was found."
-                        ),
-                    }
+            if appointment is None:
+                return {
+                    "success": False,
+                    "message": (
+                        "No matching upcoming confirmed appointment was found."
+                    ),
+                }
 
-                (
-                    old_start_time,
-                    old_end_time,
-                    doctor_id,
-                    event_id,
-                    patient_name,
-                    doctor_name,
-                    duration_minutes,
-                ) = appointment
+            (
+                old_start_time,
+                old_end_time,
+                doctor_id,
+                event_id,
+                _patient_name,
+                doctor_name,
+                duration_minutes,
+            ) = appointment
 
-                if not event_id:
-                    return {
-                        "success": False,
-                        "message": (
-                            "This appointment has no Google Calendar event. "
-                            "Please contact the clinic."
-                        ),
-                    }
+            if not event_id:
+                return {
+                    "success": False,
+                    "message": (
+                        "This appointment has no Google Calendar event. "
+                        "Please contact the clinic."
+                    ),
+                }
 
-                # Step 2: Calculate the new appointment end time.
-                new_end_time = new_start_time + timedelta(
-                    minutes=duration_minutes
-                )
+            closed = why_closed(cur, doctor_id, new_start_time, duration_minutes)
+            if closed:
+                return {"success": False, "message": closed}
 
-                # Step 3: Update PostgreSQL.
-                # The exclusion constraint prevents overlapping appointments.
-                cur.execute(
-                    """
+            # Step 2: Calculate the new appointment end time.
+            new_end_time = new_start_time + timedelta(minutes=duration_minutes)
+
+            # Step 3: Update PostgreSQL.
+            # The exclusion constraint prevents overlapping appointments.
+            cur.execute(
+                """
                     UPDATE appointments
                     SET start_time = %s,
                         end_time = %s
                     WHERE id = %s
                     """,
-                    (
-                        new_start_time,
-                        new_end_time,
-                        appointment_id,
-                    ),
-                )
+                (
+                    new_start_time,
+                    new_end_time,
+                    appointment_id,
+                ),
+            )
 
-                # Step 4: Update the existing Google Calendar event.
-                calendar_update_attempted = True
+            # Step 4: Update the existing Google Calendar event.
+            calendar_update_attempted = True
 
-                calendar_start = new_start_time.astimezone(INDIA_TZ)
-                calendar_end = new_end_time.astimezone(INDIA_TZ)
+            calendar_start = new_start_time.astimezone(INDIA_TZ)
+            calendar_end = new_end_time.astimezone(INDIA_TZ)
 
-                update_calendar_event(
-                    event_id=event_id,
-                    start_time=calendar_start,
-                    end_time=calendar_end,
-                )
+            update_calendar_event(
+                event_id=event_id,
+                start_time=calendar_start,
+                end_time=calendar_end,
+            )
 
         # Database transaction committed successfully.
         return {
@@ -670,12 +679,10 @@ def reschedule_appointment(
 
         return {
             "success": False,
-            "message": (
-                "Could not reschedule the appointment. "
-                "Please try again."
-            ),
+            "message": ("Could not reschedule the appointment. Please try again."),
         }
-    
+
+
 def get_all_patients() -> list[dict]:
     """Fetch all registered patients with appointment statistics."""
 
@@ -685,17 +692,28 @@ def get_all_patients() -> list[dict]:
             p.full_name,
             p.phone,
             COUNT(a.id) AS total_appointments,
-            MAX(a.start_time) AS last_appointment
+            MAX(a.start_time) AS last_appointment,
+            (
+                SELECT a2.status
+                FROM appointments a2
+                WHERE a2.patient_id = p.id
+                ORDER BY a2.start_time DESC, a2.id DESC
+                LIMIT 1
+            ) AS last_appointment_status,
+            EXISTS (
+                SELECT 1
+                FROM patient_accounts pa
+                WHERE pa.patient_id = p.id AND pa.password_hash IS NOT NULL
+            ) AS has_login
         FROM patients p
         LEFT JOIN appointments a ON a.patient_id = p.id
         GROUP BY p.id, p.full_name, p.phone
         ORDER BY p.id DESC
     """
 
-    with psycopg.connect(get_database_url()) as conn:
-        with conn.cursor() as cur:
-            cur.execute(query)
-            rows = cur.fetchall()
+    with psycopg.connect(get_database_url()) as conn, conn.cursor() as cur:
+        cur.execute(query)
+        rows = cur.fetchall()
 
     return [
         {
@@ -703,9 +721,9 @@ def get_all_patients() -> list[dict]:
             "full_name": row[1],
             "phone": row[2],
             "total_appointments": row[3],
-            "last_appointment": (
-                row[4].isoformat() if row[4] else None
-            ),
+            "last_appointment": (row[4].isoformat() if row[4] else None),
+            "last_appointment_status": row[5],
+            "has_login": row[6],
         }
         for row in rows
     ]
